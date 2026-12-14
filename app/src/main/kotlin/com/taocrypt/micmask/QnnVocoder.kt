@@ -10,6 +10,9 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import kotlin.math.ln
+import kotlin.math.log10
+import kotlin.math.sin
 
 /**
  * 骁龙 NPU（QNN HTP）声码器：与 NEON 声码器共用拆分产物（前半图 + MMVOC16 权重），
@@ -285,30 +288,61 @@ object QnnVocoder {
     ) : java.io.Closeable {
         private val lens = IntArray(sp.stages.size).also { var l = t; for ((i, st) in sp.stages.withIndex()) { l *= st.rate; it[i] = l } }
         private val poly = Array(sp.stages.size) { i -> FloatArray(sp.stages[i].noiseS * lens[i]) }
+        // Reusable tensor buffers to avoid allocation overhead per run()
+        private val zTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(FloatArray(sp.cin * t)), longArrayOf(1, sp.cin.toLong(), t.toLong()))
+        private val condTensor = if (hasCond) OnnxTensor.createTensor(env, FloatBuffer.wrap(FloatArray(sp.c0)), longArrayOf(1, sp.c0.toLong(), 1)) else null
+        private val hTensors = sp.stages.mapIndexed { i, st ->
+            OnnxTensor.createTensor(env, FloatBuffer.wrap(FloatArray(st.noiseS * lens[i])), longArrayOf(1, st.noiseS.toLong(), lens[i].toLong()))
+        }
+        private val ins = LinkedHashMap<String, OnnxTensor>()
 
         /** 与 NeonVocoder.Dec.run 同样的接口：z[C*T] har[T*upp] cond[c0]? → 48k 波形 [T*480] */
         @Synchronized fun run(z: FloatArray, tt: Int, har: FloatArray, cond: FloatArray?): FloatArray {
             require(tt == t) { "块长 $tt 与 NPU 图 $t 不符" }
-            val ins = LinkedHashMap<String, OnnxTensor>()
             try {
-                ins["z"] = OnnxTensor.createTensor(env, FloatBuffer.wrap(z), longArrayOf(1, sp.cin.toLong(), t.toLong()))
-                if (hasCond) ins["cond"] = OnnxTensor.createTensor(env, FloatBuffer.wrap(cond ?: FloatArray(sp.c0)), longArrayOf(1, sp.c0.toLong(), 1))
+                // Update tensor data in-place (zero-copy reuse)
+                zTensor.floatBuffer.rewind()
+                zTensor.floatBuffer.put(z)
+                ins["z"] = zTensor
+
+                if (hasCond) {
+                    condTensor!!.floatBuffer.rewind()
+                    condTensor!!.floatBuffer.put(cond ?: FloatArray(sp.c0))
+                    ins["cond"] = condTensor!!
+                }
+
+                // Pre-fill h tensors with polyphase converted data
                 for ((i, st) in sp.stages.withIndex()) {
                     val sN = st.noiseS; val lo = lens[i]; val p = poly[i]
-                    for (m in 0 until lo) { val base = m * sN; for (ph in 0 until sN) p[ph * lo + m] = har[base + ph] }
-                    ins["h$i"] = OnnxTensor.createTensor(env, FloatBuffer.wrap(p), longArrayOf(1, sN.toLong(), lo.toLong()))
+                    var m = 0
+                    while (m < lo) {
+                        val base = m * sN
+                        for (ph in 0 until sN) p[ph * lo + m] = har[base + ph]
+                        m++
+                    }
+                    hTensors[i].floatBuffer.rewind()
+                    hTensors[i].floatBuffer.put(p)
+                    ins["h$i"] = hTensors[i]
                 }
+
                 s.run(ins).use { res ->
                     val fb = (res.get(0) as OnnxTensor).floatBuffer
                     val y = FloatArray(fb.remaining()); fb.get(y)
                     return tail(y)
                 }
-            } finally { ins.values.forEach { runCatching { it.close() } } }
+            } finally {
+                // Don't close reusable tensors
+            }
         }
 
         private fun tail(o: FloatArray): FloatArray = tail48(sp, t, o)
 
-        override fun close() { runCatching { s.close() } }
+        override fun close() {
+            runCatching { zTensor.close() }
+            runCatching { condTensor?.close() }
+            hTensors.forEach { runCatching { it.close() } }
+            runCatching { s.close() }
+        }
     }
 
     private fun qnnOpts(dir: File, gen: File?): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
@@ -402,4 +436,4 @@ object QnnVocoder {
         verdicts.putIfAbsent(base.path, true)
         return dec
     }
-}
+                      }
