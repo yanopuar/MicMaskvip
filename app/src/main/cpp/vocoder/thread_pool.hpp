@@ -52,15 +52,15 @@ class ThreadPool {
       std::lock_guard<std::mutex> lk(mu_);
       fn_ = &fn;
       n_ = n;
-      next_.store(0);
-      active_.store(static_cast<int>(workers_.size()));
+      next_.store(0, std::memory_order_relaxed);
+      active_.store(static_cast<int>(workers_.size()), std::memory_order_relaxed);
       ++gen_;
     }
     cv_.notify_all();
     work();
-    // spin briefly, then block until workers finish
+    // Fast spin-wait for short tasks to avoid syscall overhead
     for (int spin = 0; active_.load(std::memory_order_acquire) > 0; ++spin) {
-      if (spin > 2000) {
+      if (spin > 1000) {  // Reduced spin threshold
         std::unique_lock<std::mutex> lk(mu_);
         done_cv_.wait(lk, [&] { return active_.load() == 0; });
         break;
@@ -70,12 +70,42 @@ class ThreadPool {
     fn_ = nullptr;
   }
 
+  // Batch version for multiple parallel_for calls with same function signature
+  template<typename Fn>
+  void parallel_for_batch(int n, Fn&& fn) {
+    if (n <= 0) return;
+    if (workers_.empty() || n == 1) {
+      for (int i = 0; i < n; ++i) fn(i);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      fn_ = nullptr;
+      batch_fn_ = [fn = std::forward<Fn>(fn)](int i) mutable { fn(i); };
+      n_ = n;
+      next_.store(0, std::memory_order_relaxed);
+      active_.store(static_cast<int>(workers_.size()), std::memory_order_relaxed);
+      ++gen_;
+    }
+    cv_.notify_all();
+    work();
+    for (int spin = 0; active_.load(std::memory_order_acquire) > 0; ++spin) {
+      if (spin > 1000) {
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [&] { return active_.load() == 0; });
+        break;
+      }
+      std::this_thread::yield();
+    }
+  }
+
  private:
   std::vector<std::thread> workers_;
   std::vector<int> affinity_;
   std::mutex mu_;
   std::condition_variable cv_, done_cv_;
   const std::function<void(int)>* fn_ = nullptr;
+  std::function<void(int)> batch_fn_;
   int n_ = 0;
   uint64_t gen_ = 0;
   bool quit_ = false;
@@ -85,7 +115,8 @@ class ThreadPool {
     for (;;) {
       int i = next_.fetch_add(1, std::memory_order_relaxed);
       if (i >= n_) break;
-      (*fn_)(i);
+      if (fn_) (*fn_)(i);
+      else if (batch_fn_) batch_fn_(i);
     }
   }
 
