@@ -55,6 +55,15 @@ void activate_row(const float* src, uint16_t* dst, int n, float slope) {
     float16x8_t h = vcombine_f16(vcvt_f16_f32(lo), vcvt_f16_f32(hi));
     vst1q_u16(dst + i, vreinterpretq_u16_f16(h));
   }
+  // Tail handling with vectorized store (4 elements at a time)
+  for (; i + 4 <= n; i += 4) {
+    float32x4_t v = vld1q_f32(src + i);
+    if (slope != 1.f) {
+      v = vbslq_f32(vcltq_f32(v, vdupq_n_f32(0.f)), vmulq_n_f32(v, slope), v);
+    }
+    float16x4_t h = vcvt_f16_f32(v);
+    vst1_u16(dst + i, vreinterpret_u16_f16(h));
+  }
   for (; i < n; ++i) {
     __fp16 h = static_cast<__fp16>(src[i] < 0.f ? src[i] * slope : src[i]);
     memcpy(dst + i, &h, 2);
@@ -65,10 +74,11 @@ namespace {
 
 constexpr int kTT16 = 24;  // 8 co x 24 t (3 x float16x8)
 constexpr int kFlushTerms = 64;  // fp16 terms per fp32 flush: decoder SNR ~55 dB vs fp32
+constexpr int kUnrollCi = 4;  // unroll factor for input channels for better ILP
 
 template<int Channels>
 __attribute__((always_inline)) inline void flush(float* y, int ldy, float16x8_t (&acc)[Channels][3], bool first,
-                                                const ConvArgs& a, int cot, int t0) {
+                                                 const ConvArgs& a, int cot, int t0) {
 #pragma unroll
   for (int c = 0; c < Channels; ++c) {
     int co = cot * Channels + c;
@@ -108,23 +118,42 @@ void tile_f16(const ConvArgs& a, int cot, int t0, float* y, int ldy) {
   bool first = true;
   for (int c0 = 0; c0 < Ci; c0 += ci_chunk) {
     int c1 = std::min(Ci, c0 + ci_chunk);
-    for (int ci = c0; ci < c1; ++ci) {
-      const __fp16* xr = X + static_cast<ptrdiff_t>(ci) * a.ldx + t0;
-      for (int tp = 0; tp < nt; ++tp, wp += Channels) {
-        const __fp16* xp = xr + a.off[tp];
-        float16x8_t x0 = vld1q_f16(xp), x1 = vld1q_f16(xp + 8), x2 = vld1q_f16(xp + 16);
+    // Unroll input channel loop for better ILP
+    for (int ci = c0; ci < c1; ci += kUnrollCi) {
+      int ci_end = std::min(c1, ci + kUnrollCi);
+      for (int tp = 0; tp < nt; ++tp) {
+        // Pre-load weights for unrolled channels
+        const __fp16* wp_base = wp;
+        float16x8_t w_regs[kUnrollCi];
+        int valid_ci = 0;
+        for (int uci = ci; uci < ci_end; ++uci) {
+          if (Channels == 1) {
+            w_regs[valid_ci] = vdupq_n_f16(*wp_base);
+          } else {
+            w_regs[valid_ci] = vld1q_f16(wp_base);
+          }
+          wp_base += Channels;
+          ++valid_ci;
+        }
+        wp += (ci_end - ci) * Channels;
+
+        for (int uci = ci; uci < ci_end; ++uci) {
+          const __fp16* xr = X + static_cast<ptrdiff_t>(uci) * a.ldx + t0;
+          for (int tp = 0; tp < nt; ++tp, wp += Channels) {
+            const __fp16* xp = xr + a.off[tp];
+            float16x8_t x0 = vld1q_f16(xp), x1 = vld1q_f16(xp + 8), x2 = vld1q_f16(xp + 16);
 #define RVC_FMA(l)                                          \
   acc[l][0] = vfmaq_laneq_f16(acc[l][0], x0, w, l);         \
   acc[l][1] = vfmaq_laneq_f16(acc[l][1], x1, w, l);         \
   acc[l][2] = vfmaq_laneq_f16(acc[l][2], x2, w, l);
+        const auto w = w_regs[uci - ci];
         if constexpr (Channels == 1) {
-          const auto w = vdupq_n_f16(*wp);
           RVC_FMA(0)
         } else {
-          const auto w = vld1q_f16(wp);
           RVC_FMA(0) RVC_FMA(1) RVC_FMA(2) RVC_FMA(3) RVC_FMA(4) RVC_FMA(5) RVC_FMA(6) RVC_FMA(7)
         }
 #undef RVC_FMA
+        }
       }
     }
     flush(y, ldy, acc, first, a, cot, t0);
