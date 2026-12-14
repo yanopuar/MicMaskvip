@@ -34,7 +34,7 @@ android {
     }
 
     // 原生 NEON fp16 声码器（app/src/main/cpp，内核移植自 nasuiyile/mobile-rvc，MIT）
-    ndkVersion = "28.2.13676358"
+        ndkVersion = "27.0.12077973"
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
