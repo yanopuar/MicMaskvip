@@ -587,6 +587,9 @@ class LiveRvc(private val open0: (String) -> Any?) {
     }
     private fun boost() { runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }.onFailure { runCatching { android.os.Process.setThreadPriority(-10) } } }
     private val blockOrder = RvcBlockOrder()
+        // Pre-allocated silence buffer for zero-latency silence emission
+    private val silenceBuffer = ShortArray(BLOCK_S + XF * UPP)
+    private val silenceFloatBuffer = FloatArray(BLOCK_S + XF * UPP)
 
     @Volatile var lastFeatMs = 0L; private set
     @Volatile var lastSynMs = 0L; private set
