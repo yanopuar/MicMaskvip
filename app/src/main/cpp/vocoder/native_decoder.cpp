@@ -15,6 +15,10 @@
 #include "conv_kernels.hpp"
 #include "thread_pool.hpp"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace mmvoc {
 
 namespace {
@@ -80,6 +84,108 @@ void same_taps(int K, int dil, int pad, std::vector<int>& kidx, std::vector<int>
     off.push_back(k * dil - pad);
   }
 }
+
+// NEON-optimized polyphase conversion for noise_conv
+#if defined(__aarch64__)
+void polyphase_convert_neon(const float* src, float* dst, int Lo, int s) {
+  // src: [Lo * s] interleaved -> dst: [s][Lo] deinterleaved
+  // dst[ph * Lo + m] = src[m * s + ph]
+  for (int m = 0; m < Lo; m += 4) {
+    int rem = std::min(4, Lo - m);
+    for (int ph = 0; ph < s; ++ph) {
+      float* dp = dst + static_cast<size_t>(ph) * Lo + m;
+      const float* sp = src + static_cast<size_t>(m) * s + ph;
+      if (rem == 4) {
+        float32x4_t v;
+        v[0] = sp[0 * s];
+        v[1] = sp[1 * s];
+        v[2] = sp[2 * s];
+        v[3] = sp[3 * s];
+        vst1q_f32(dp, v);
+      } else {
+        for (int i = 0; i < rem; ++i) dp[i] = sp[i * s];
+      }
+    }
+  }
+}
+#endif
+
+// NEON-optimized resblock accumulation
+#if defined(__aarch64__)
+void resblock_accumulate_neon(float* XS, const float* R, int cout, int Lo, float inv, bool last) {
+  int c = 0;
+  for (; c + 3 < cout; c += 4) {
+    float* d0 = XS + static_cast<size_t>(c) * Lo;
+    float* d1 = XS + static_cast<size_t>(c + 1) * Lo;
+    float* d2 = XS + static_cast<size_t>(c + 2) * Lo;
+    float* d3 = XS + static_cast<size_t>(c + 3) * Lo;
+    const float* sr0 = R + static_cast<size_t>(c) * Lo;
+    const float* sr1 = R + static_cast<size_t>(c + 1) * Lo;
+    const float* sr2 = R + static_cast<size_t>(c + 2) * Lo;
+    const float* sr3 = R + static_cast<size_t>(c + 3) * Lo;
+    for (int t = 0; t + 3 < Lo; t += 4) {
+      float32x4_t r0 = vld1q_f32(sr0 + t);
+      float32x4_t r1 = vld1q_f32(sr1 + t);
+      float32x4_t r2 = vld1q_f32(sr2 + t);
+      float32x4_t r3 = vld1q_f32(sr3 + t);
+      if (last) {
+        float32x4_t inv4 = vdupq_n_f32(inv);
+        vst1q_f32(d0 + t, vfmaq_f32(vld1q_f32(d0 + t), r0, inv4));
+        vst1q_f32(d1 + t, vfmaq_f32(vld1q_f32(d1 + t), r1, inv4));
+        vst1q_f32(d2 + t, vfmaq_f32(vld1q_f32(d2 + t), r2, inv4));
+        vst1q_f32(d3 + t, vfmaq_f32(vld1q_f32(d3 + t), r3, inv4));
+      } else {
+        vst1q_f32(d0 + t, vaddq_f32(vld1q_f32(d0 + t), r0));
+        vst1q_f32(d1 + t, vaddq_f32(vld1q_f32(d1 + t), r1));
+        vst1q_f32(d2 + t, vaddq_f32(vld1q_f32(d2 + t), r2));
+        vst1q_f32(d3 + t, vaddq_f32(vld1q_f32(d3 + t), r3));
+      }
+    }
+    for (int t = Lo - (Lo & 3); t < Lo; ++t) {
+      d0[t] += sr0[t]; if (last) d0[t] *= inv;
+      d1[t] += sr1[t]; if (last) d1[t] *= inv;
+      d2[t] += sr2[t]; if (last) d2[t] *= inv;
+      d3[t] += sr3[t]; if (last) d3[t] *= inv;
+    }
+  }
+  for (; c < cout; ++c) {
+    float* d = XS + static_cast<size_t>(c) * Lo;
+    const float* sr = R + static_cast<size_t>(c) * Lo;
+    for (int t = 0; t < Lo; ++t) {
+      d[t] += sr[t];
+      if (last) d[t] *= inv;
+    }
+  }
+}
+#endif
+
+// NEON-optimized 48kHz tail resampler
+#if defined(__aarch64__)
+void resample_tail_neon(const float* o, int L, const float* h, int taps, int up, int dn, int off, float* out, int nout, ThreadPool& pool) {
+  const int parts = std::max(1, pool.size() * 2);
+  pool.parallel_for(parts, [&](int part) {
+    int j0 = static_cast<int>(static_cast<long long>(nout) * part / parts);
+    int j1 = static_cast<int>(static_cast<long long>(nout) * (part + 1) / parts);
+    for (int j = j0; j < j1; ++j) {
+      long long pos = off + static_cast<long long>(j) * dn;
+      long long mlo = pos - taps + 1 <= 0 ? 0 : (pos - taps + 1 + up - 1) / up;
+      long long mhi = std::min<long long>(L - 1, pos / up);
+      float acc = 0.f;
+      // Vectorized inner loop
+      long long m = mlo;
+      for (; m + 3 <= mhi; m += 4) {
+        float32x4_t ov = vld1q_f32(o + m);
+        float32x4_t hv = vld1q_f32(h + (pos - m * up));
+        acc += vaddvq_f32(vmulq_f32(ov, hv));
+      }
+      for (; m <= mhi; ++m) {
+        acc += o[m] * h[pos - m * up];
+      }
+      out[j] = acc;
+    }
+  });
+}
+#endif
 
 }  // namespace
 
@@ -364,8 +470,12 @@ void NativeDecoder::run(const float* z, int T, const float* har, const float* co
       const float* source = har;
       if (s > 1) {
         float* poly = fbuf_[r].data();  // The residual branch starts after the noise convolution.
+#if defined(__aarch64__)
+        polyphase_convert_neon(har, poly, Lo, s);
+#else
         for (int m = 0; m < Lo; ++m)
           for (int ph = 0; ph < s; ++ph) poly[static_cast<size_t>(ph) * Lo + m] = har[static_cast<size_t>(m) * s + ph];
+#endif
         source = poly;
       }
       make_input(1, source, Lo, s, Lo, 1.f);
@@ -403,6 +513,9 @@ void NativeDecoder::run(const float* z, int T, const float* har, const float* co
       if (j != 0) {
         const bool last = j + 1 == num_kernels_;
         const float inv = 1.f / num_kernels_;
+#if defined(__aarch64__)
+        resblock_accumulate_neon(XS, R, st.cout, Lo, inv, last);
+#else
         pool.parallel_for(st.cout, [&](int c) {
           float* d = XS + static_cast<size_t>(c) * ldo;
           const float* sr = R + static_cast<size_t>(c) * ldo;
@@ -411,6 +524,7 @@ void NativeDecoder::run(const float* z, int T, const float* har, const float* co
             if (last) d[t] *= inv;
           }
         });
+#endif
       }
     }
     L = Lo;
@@ -432,6 +546,9 @@ void NativeDecoder::run(const float* z, int T, const float* har, const float* co
   for (int t = 0; t < L; ++t) o[t] = std::tanh(yp[t]);
   const int taps = static_cast<int>(h_.size());
   const float* h = h_.data();
+#if defined(__aarch64__)
+  resample_tail_neon(o, L, h, taps, up_, dn_, off_, out, nout, pool);
+#else
   pool.parallel_for(std::max(1, pool.size() * 2), [&](int part) {
     int parts = std::max(1, pool.size() * 2);
     int j0 = static_cast<int>(static_cast<long long>(nout) * part / parts);
@@ -446,6 +563,7 @@ void NativeDecoder::run(const float* z, int T, const float* har, const float* co
       out[j] = acc;
     }
   });
+#endif
 }
 
 }  // namespace mmvoc
