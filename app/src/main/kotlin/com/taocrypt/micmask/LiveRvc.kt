@@ -2055,7 +2055,14 @@ class LiveRvc(private val open0: (String) -> Any?) {
                 if (running && waitMs > 0) Thread.sleep(waitMs)
                 if (credit > 0 && L.enabled) L.m("RVC_SILENCE_PACE creditSamples=$credit waitMs=${waitMs.coerceAtLeast(0L)}")
                 outGain = 1f
-                emit(FloatArray(block.samples + XF))
+                // Use pre-allocated buffer to avoid allocation
+                val y = silenceFloatBuffer
+                if (y.size != block.samples + XF) {
+                    emit(FloatArray(block.samples + XF))
+                } else {
+                    java.util.Arrays.fill(y, 0f)
+                    emit(y)
+                }
                 expireRuntimeTrial(block.samples * 1000 / SR)
                 if (inEnd >= 0) blockTrace?.let { cb -> runCatching { cb(inEnd, block.samples, tAvail, tStart, System.nanoTime(), true) } }
                 health.overBudget(false)
